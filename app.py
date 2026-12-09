@@ -117,22 +117,53 @@ def last_soil_test():
     return jsonify(dict(r) if r else None)
 
 # ---------- weather (built in) ----------
+class Upstream(Exception): pass                     # weather service problem (message is safe to show)
+CACHE = {}                                          # key -> (time, value): fewer calls = fewer rate-limit errors
+HEADERS = {"User-Agent": "AgriRove/1.0 (college project)"}
+
+def fetch_json(url, params):
+    """GET with 3 tries. Open-Meteo rate-limits shared cloud IPs (HTTP 429), so wait and retry."""
+    last = "no answer"
+    for attempt in range(3):
+        try:
+            r = requests.get(url, params=params, headers=HEADERS, timeout=15)
+            try: j = r.json()
+            except ValueError: j = {}
+            if r.status_code == 200 and not (isinstance(j, dict) and j.get("error")): return j
+            last = (j.get("reason") if isinstance(j, dict) else None) or f"HTTP {r.status_code}"
+        except requests.RequestException as e:
+            last = type(e).__name__
+        app.logger.warning("Open-Meteo attempt %d failed: %s (%s)", attempt + 1, last, url)
+        time.sleep(1.5 * (attempt + 1))
+    raise Upstream(last)
+
+def cached(key, ttl, make):
+    hit = CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl: return hit[1]
+    val = make()
+    if len(CACHE) > 500: CACHE.clear()
+    CACHE[key] = (time.time(), val); return val
+
 def geocode(place):
-    r = requests.get("https://geocoding-api.open-meteo.com/v1/search",
-                     params={"name": place, "count": 1}, timeout=10).json()
-    if not r.get("results"): return None
-    x = r["results"][0]
-    return x["latitude"], x["longitude"], f'{x["name"]}, {x.get("admin1", "")}'
+    def make():
+        r = fetch_json("https://geocoding-api.open-meteo.com/v1/search", {"name": place, "count": 1})
+        if not r.get("results"): return None
+        x = r["results"][0]
+        return x["latitude"], x["longitude"], f'{x["name"]}, {x.get("admin1", "")}'
+    return cached(("geo", place.lower()), 86400, make)
 
 def forecast(lat, lon):
-    r = requests.get("https://api.open-meteo.com/v1/forecast", params={
-        "latitude": lat, "longitude": lon, "forecast_days": 10, "timezone": "auto",
-        "daily": "precipitation_sum,precipitation_probability_max,et0_fao_evapotranspiration,temperature_2m_max,temperature_2m_mean"},
-        timeout=10).json()["daily"]
-    return [dict(date=r["time"][i], rain=r["precipitation_sum"][i] or 0,
-                 prob=r["precipitation_probability_max"][i] or 0,
-                 et0=r["et0_fao_evapotranspiration"][i] or 0,
-                 tmax=r["temperature_2m_max"][i], tmean=r["temperature_2m_mean"][i] or 0) for i in range(len(r["time"]))]
+    def make():
+        r = fetch_json("https://api.open-meteo.com/v1/forecast", {
+            "latitude": lat, "longitude": lon, "forecast_days": 10, "timezone": "auto",
+            "daily": "precipitation_sum,precipitation_probability_max,et0_fao_evapotranspiration,temperature_2m_max,temperature_2m_mean"})
+        try: r = r["daily"]
+        except KeyError: raise Upstream("unexpected reply")
+        return [dict(date=r["time"][i], rain=r["precipitation_sum"][i] or 0,
+                     prob=r["precipitation_probability_max"][i] or 0,
+                     et0=r["et0_fao_evapotranspiration"][i] or 0,
+                     tmax=r["temperature_2m_max"][i], tmean=r["temperature_2m_mean"][i] or 0) for i in range(len(r["time"]))]
+    return cached(("fc", round(lat, 2), round(lon, 2)), 1800, make)    # forecast reused for 30 min
 
 # ---------- optional ML model (train with train_model.py) ----------
 try:
@@ -163,14 +194,14 @@ def irrigation():
     place = request.args.get("place", "").strip()
     if not (2 <= len(place) <= 80): raise Bad("Enter a valid place name")
     try: g = geocode(place)
-    except requests.RequestException: return jsonify(error="Weather service unavailable, try again"), 502
+    except Upstream as e: return jsonify(error=f"Weather service unavailable ({e}). Try again in a minute."), 502
     if not g: return jsonify(error="Place not found"), 400
     lat, lon, name = g
     row = run("SELECT * FROM readings WHERE moisture IS NOT NULL ORDER BY id DESC LIMIT 1", fetch="one")
     if not row: return jsonify(error="No rover moisture reading yet"), 400
     m0 = row["moisture"]
     try: days = forecast(lat, lon)
-    except (requests.RequestException, KeyError): return jsonify(error="Weather service unavailable, try again"), 502
+    except Upstream as e: return jsonify(error=f"Weather service unavailable ({e}). Try again in a minute."), 502
     m, proj = m0, []
     for d in days:  # simple water balance: rain (if likely) adds, evapotranspiration removes
         eff_rain = d["rain"] if d["prob"] >= 50 else d["rain"] * d["prob"] / 100
