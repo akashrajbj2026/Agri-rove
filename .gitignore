@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+agrirove.db
+crop_model.joblib
+.env
+.venv/
