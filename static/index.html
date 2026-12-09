@@ -82,10 +82,24 @@ async function saveReadings(){const e=check();$("e0").textContent=e;if(e)return;
  const b=await api("/api/soil-test",{n:+$("n").value,p:+$("p").value,k:+$("k").value});
  const err=a.error||b.error;if(err){$("e0").textContent=err;return}go(1)}
 const PLACE=/^[\p{L}\p{M}\s.,'-]{2,80}$/u;
+/* Weather is downloaded by YOUR browser (Open-Meteo allows this), so each visitor uses their own IP and the shared server IP never hits the free daily limit. */
+const memo={};
+async function om(url,p){const k=url+JSON.stringify(p);if(memo[k])return memo[k];
+ const r=await fetch(url+"?"+new URLSearchParams(p)),j=await r.json().catch(()=>({}));
+ if(!r.ok||j.error)throw new Error(j.reason||"HTTP "+r.status);return memo[k]=j}
+async function weather(place){
+ const g=await om("https://geocoding-api.open-meteo.com/v1/search",{name:place,count:1});
+ if(!g.results)throw new Error("Place not found");const x=g.results[0];
+ const f=(await om("https://api.open-meteo.com/v1/forecast",{latitude:x.latitude,longitude:x.longitude,forecast_days:10,timezone:"auto",
+  daily:"precipitation_sum,precipitation_probability_max,et0_fao_evapotranspiration,temperature_2m_max,temperature_2m_mean"})).daily;
+ return{name:`${x.name}, ${x.admin1||""}`,days:f.time.map((t,i)=>({date:t,rain:f.precipitation_sum[i]||0,prob:f.precipitation_probability_max[i]||0,
+  et0:f.et0_fao_evapotranspiration[i]||0,tmax:f.temperature_2m_max[i]??0,tmean:f.temperature_2m_mean[i]||0}))}}
 async function irrig(){const place=$("place").value.trim();$("e1").textContent="";
  if(!PLACE.test(place)){$("e1").textContent="Enter a valid place name (letters only).";return}
  $("irOut").innerHTML='<div class="msg">Doing weather forecast....</div>';
- const r=await api("/api/irrigation?place="+encodeURIComponent(place));
+ let r;
+ try{const w=await weather(place);r=await api("/api/irrigation",{place:w.name,days:w.days})}
+ catch(e){if(e.message==="Place not found")r={error:"Place not found"};else r=await api("/api/irrigation?place="+encodeURIComponent(place))}
  if(r.error){$("irOut").innerHTML="";$("e1").textContent=r.error;return}
  const yes=r.decision==="IRRIGATE",D=r.days;
  const rain=D.reduce((a,d)=>a+d.rain,0),et=D.reduce((a,d)=>a+d.et0,0),end=D[D.length-1].projected;
@@ -115,7 +129,8 @@ $("kc").onclick=e=>{if(!kst)return;const c=$("kc"),r=c.getBoundingClientRect(),S
 const soil=()=>({ph:+$("ph").value,n:+$("n").value,p:+$("p").value,k:+$("k").value});
 async function crops(){const a=$("area").value.trim();$("e2").textContent="";
  if(a&&!PLACE.test(a)){$("e2").textContent="Enter a valid area name.";return}
- const r=await api("/api/crops",{...soil(),area:a,season:$("season").value,water:$("water").value});
+ let temp=null;if(a){try{const w=await weather(a);temp=w.days.reduce((s,d)=>s+d.tmean,0)/w.days.length}catch(e){}}
+ const r=await api("/api/crops",{...soil(),area:a,season:$("season").value,water:$("water").value,...(temp===null?{}:{temp:Math.round(temp*10)/10})});
  if(r.error){$("e2").textContent=r.error;return}go(3);
  $("crOut").innerHTML=`<div class="card">Soil fertility: N ${esc(r.levels.N)}, P ${esc(r.levels.P)}, K ${esc(r.levels.K)} · pH ${esc($("ph").value)}${r.amendments.map(x=>`<br><span class="err">${esc(x)}</span>`).join("")}</div>`+
  (r.ml?`<div class="card"><b>AI model (Random Forest)</b> · top matches at ~${r.ml_temp} °C in ${esc(a)}<br>${r.ml.map(m=>`<span class="tag">${esc(m.crop)} ${m.prob}%</span>`).join("")}</div>`:
